@@ -1059,15 +1059,30 @@ const operational = spawnSync(
   { encoding: "utf8", input: "operational watcher injection" },
 );
 if (operational.status !== 0) throw new Error(`could not create operational input: ${operational.stderr}`);
-await fire("before_agent_start", { prompt: operational.stdout }, mainCtx);
+await fire("before_agent_start", { messageType: "user", prompt: operational.stdout }, mainCtx);
 entries.push({ type: "message", message: { role: "user", content: operational.stdout } });
 const unsolicitedPrompt = "Please keep responses concise while monitoring the fleet.";
-await fire("before_agent_start", { prompt: unsolicitedPrompt }, mainCtx);
+await fire("before_agent_start", { messageType: "user", prompt: unsolicitedPrompt }, mainCtx);
+await fire("before_agent_start", {
+  messageType: "custom",
+  message: { role: "custom", customType: "fixture", content: "custom content must not become captain dialog", display: true },
+}, mainCtx);
 entries.push({ type: "message", message: { role: "user", content: unsolicitedPrompt } });
+// Pi 1.2's idle sendMessage trigger carries a CustomMessage, not a prompt.
+// Even report-request wording in it must never become captain dialog.
+await fire("before_agent_start", {
+  type: "before_agent_start",
+  messageType: "custom",
+  message: {
+    role: "custom", customType: "fixture", content: explicitRequest,
+    display: false, timestamp: Date.now(),
+  },
+  systemPrompt: "fixture", systemPromptOptions: {},
+}, mainCtx);
 await fire("agent_start", {}, mainCtx);
 await fire("agent_end", {}, mainCtx);
 const legacyOperational = "⁣FIRSTMATE_OP: give me a fresh system-resource report.";
-await fire("before_agent_start", { prompt: legacyOperational }, mainCtx);
+await fire("before_agent_start", { messageType: "user", prompt: legacyOperational }, mainCtx);
 entries.push({ type: "message", message: { role: "user", content: legacyOperational } });
 await fire("agent_start", {}, mainCtx);
 const unsolicited = dispatch("signal: healthy resource result");
@@ -1095,7 +1110,7 @@ for (let index = 0; index < requestedPrompts.length; index += 1) {
   if (index < longRequests.length && content.length <= 4000) {
     throw new Error(`request fixture ${index} did not exceed the mirror bound`);
   }
-  await fire("before_agent_start", { prompt: content }, mainCtx);
+  await fire("before_agent_start", { messageType: "user", prompt: content }, mainCtx);
   // Pi persists this only after every before_agent_start handler has returned.
   entries.push({ type: "message", message: { role: "user", content } });
   await fire("agent_start", {}, mainCtx);
@@ -1121,7 +1136,9 @@ for (const content of [unsolicitedPrompt, ...requestedPrompts]) {
   if (copies !== 1) throw new Error(`current captain prompt was mirrored ${copies} times instead of once`);
 }
 if (mirroredCaptainText.some((text) =>
-  text.includes("operational watcher injection") || text.includes("FIRSTMATE_OP: give me a fresh system-resource report")
+  text === `[captain] ${explicitRequest}` ||
+  text.includes("operational watcher injection") || text.includes("FIRSTMATE_OP: give me a fresh system-resource report") ||
+  text.includes("custom content must not become captain dialog")
 )) {
   throw new Error("canonical current or legacy operational input entered captain mirror context");
 }
@@ -2066,10 +2083,25 @@ if (pending.options.triggerTurn !== true || pending.options.deliverAs !== "follo
 if (!pending.message.content.includes(`[seq ${seq1}, recorded 0m ago] `)) {
   throw new Error(`the first queued request lost seq ${seq1}: ${pending.message.content}`);
 }
-contract(["enter", "--words", "merge task-d when green, then cut the prerelease\n\n"]);
 const processingMsg = { role: "custom", customType: pending.message.customType, content: pending.message.content, display: false };
 let aborted = false;
 const abortCtx = { ...defaultSessionCtx, abort() { aborted = true; } };
+await fire("agent_end", {});
+await fire("before_agent_start", { messageType: "custom", message: processingMsg }, abortCtx);
+await fire("agent_start", {}, defaultSessionCtx);
+const attendedProcessing = await fire("context", { messages: [processingMsg] }, abortCtx);
+if (aborted || attendedProcessing !== undefined) throw new Error("attended custom processing was aborted or filtered");
+await fire("agent_end", {});
+contract(["enter", "--words", "merge task-d when green, then cut the prerelease\n\n"]);
+for (const message of [
+  { ...processingMsg, customType: "unrelated" },
+  { ...processingMsg, content: "unrelated processing content" },
+]) {
+  await fire("before_agent_start", { messageType: "custom", message }, abortCtx);
+  const unrelated = await fire("context", { messages: [message, processingMsg] }, abortCtx);
+  if (aborted) throw new Error("unrelated custom trigger was treated as a dedicated processing run");
+  if (unrelated?.messages?.some((item) => item === processingMsg)) throw new Error("away processing was not stripped");
+}
 const streamingResult = await fire("context", {
   messages: [
     { role: "user", content: "captain still in this turn" },
@@ -2106,7 +2138,7 @@ if (openedByCaptain?.messages?.some((message) => message.customType === "fm-bran
   throw new Error(`captain-opened processing was not stripped: ${JSON.stringify(openedByCaptain)}`);
 }
 aborted = false;
-await fire("before_agent_start", { prompt: "captain typed this now" }, abortCtx);
+await fire("before_agent_start", { messageType: "user", prompt: "captain typed this now" }, abortCtx);
 const stolen = await fire("context", {
   messages: [{ role: "user", content: "captain typed this now" }, processingMsg],
 }, abortCtx);
@@ -2115,13 +2147,62 @@ if (stolen?.messages?.some((message) => message.customType === "fm-branch-proces
   throw new Error(`joined processing was not stripped from the captain-opened run: ${JSON.stringify(stolen)}`);
 }
 await fire("agent_end", {});
+for (const event of [
+  { prompt: pending.message.content },
+  { messageType: "user", prompt: pending.message.content },
+  { messageType: "custom", message: processingMsg },
+]) {
+  contract(["archive"]);
+  aborted = false;
+  await fire("before_agent_start", event, abortCtx);
+  contract(["enter", "--words", "merge task-d when green, then cut the prerelease\n\n"]);
+  await fire("agent_start", {}, defaultSessionCtx);
+  const openedByRequest = await fire("context", { messages: [...history, processingMsg] }, abortCtx);
+  if (!aborted) throw new Error(`a dedicated ${event.messageType ?? "legacy"} processing turn with history was not aborted under the record`);
+  if (openedByRequest?.messages?.some((message) => message.customType === "fm-branch-process")) {
+    throw new Error(`dedicated processing with history was not stripped: ${JSON.stringify(openedByRequest)}`);
+  }
+  await fire("agent_end", {});
+}
+for (const message of [
+  { ...processingMsg, customType: "fixture" },
+  { ...processingMsg, content: "different processing request" },
+]) {
+  aborted = false;
+  await fire("before_agent_start", {
+    type: "before_agent_start", messageType: "custom", message,
+    systemPrompt: "fixture", systemPromptOptions: {},
+  }, abortCtx);
+  const unrelated = await fire("context", { messages: [...history, message, processingMsg] }, abortCtx);
+  if (aborted) throw new Error("an unrelated custom run was aborted after a processing request joined it");
+  if (unrelated?.messages?.some((item) => item.customType === "fm-branch-process")) {
+    throw new Error(`joined processing was not stripped from a custom run: ${JSON.stringify(unrelated)}`);
+  }
+}
 aborted = false;
-await fire("before_agent_start", { prompt: pending.message.content }, abortCtx);
+await fire("before_agent_start", { messageType: "custom", message: processingMsg }, abortCtx);
 await fire("agent_start", {}, defaultSessionCtx);
 const openedByRequest = await fire("context", { messages: [...history, processingMsg] }, abortCtx);
 if (!aborted) throw new Error("a dedicated processing turn with history was not aborted under the record");
 if (openedByRequest?.messages?.some((message) => message.customType === "fm-branch-process")) {
   throw new Error(`dedicated processing with history was not stripped: ${JSON.stringify(openedByRequest)}`);
+}
+await fire("agent_end", {});
+contract(["archive"]);
+aborted = false;
+await fire("before_agent_start", {
+  type: "before_agent_start", messageType: "custom",
+  message: { ...processingMsg, timestamp: Date.now() },
+  systemPrompt: "fixture", systemPromptOptions: {},
+}, abortCtx);
+await fire("agent_start", {}, defaultSessionCtx);
+await fire("turn_start", {});
+await fire("message_start", { message: processingMsg }, abortCtx);
+contract(["enter", "--words", "merge task-d when green, then cut the prerelease\n\n"]);
+const openedByCustomRequest = await fire("context", { messages: [...history, processingMsg] }, abortCtx);
+if (!aborted) throw new Error("a custom processing turn with history was not aborted when the record appeared");
+if (openedByCustomRequest?.messages?.some((message) => message.customType === "fm-branch-process")) {
+  throw new Error(`custom processing with history was not stripped: ${JSON.stringify(openedByCustomRequest)}`);
 }
 await fire("agent_end", {});
 await fire("agent_settled", {});
@@ -2452,6 +2533,55 @@ EOF
   out=$(cat "$TMP_ROOT/node-output")
   expect_code 0 "$status" "a claimed heartbeat on a non-heartbeat wake must lift task scoping: $out"
   pass "a claimed heartbeat row on a non-heartbeat away wake lifts task scoping for the fleet report"
+}
+
+test_away_tail_names_the_standing_dispatch_only_under_the_opt_in_flag() {
+  local flag repo home out status
+  for flag in absent present; do
+    repo="$TMP_ROOT/away-standing-tail-$flag-root"
+    home="$TMP_ROOT/away-standing-tail-$flag-home"
+    mkdir -p "$home/state" "$home/config"
+    [ "$flag" = absent ] || : > "$home/config/away-standing-dispatch"
+    install_pi_branch_extension_fixture "$repo"
+    PLUGIN="$repo/.pi/extensions/fm-branch-supervision.ts" FM_HOME="$home" FM_ROOT_OVERRIDE="$ROOT" EXPECT_FLAG="$flag" \
+      DRIVER_PRELUDE="$DRIVER_PRELUDE" node --input-type=module > "$TMP_ROOT/node-output" 2>&1 <<'EOF'
+const prelude = process.env.DRIVER_PRELUDE;
+await eval(`(async () => { ${prelude}; globalThis.__t = { fire, settle, home, realRoot, bus, makeOffer, approvedProject, defaultSessionCtx }; })()`);
+const { fire, settle, home, realRoot, bus, makeOffer, approvedProject, defaultSessionCtx } = globalThis.__t;
+import { spawnSync } from "node:child_process";
+import { writeFileSync } from "node:fs";
+
+const entered = spawnSync("bash", [`${realRoot}/bin/fm-afk-contract.sh`, "enter"], {
+  encoding: "utf8",
+  env: { ...process.env, FM_HOME: home, FM_STATE_OVERRIDE: `${home}/state` },
+});
+if (entered.status !== 0) throw new Error(`fm-afk-contract.sh enter failed: ${entered.stderr}`);
+await fire("session_start", {}, defaultSessionCtx);
+writeFileSync(`${home}/state/.wake-queue`, "1\t1\tsignal\tbranch-driver.status\tsignal: branch-driver.status\n");
+let finishPrompt;
+globalThis.__fmOnBranchPrompt = () => new Promise((resolve) => { finishPrompt = resolve; });
+const offer = makeOffer("signal: branch-driver.status", [approvedProject], false, true);
+bus.emit("fm-branch-supervision:dispatch", offer);
+if (!offer.accepted) throw new Error("the away wake was refused");
+await settle(() => (globalThis.__fmPrompts ?? []).length === 1, "away branch prompt");
+const prompt = globalThis.__fmPrompts[0];
+if (!prompt.includes("POSTURE: AWAY.")) throw new Error(`the away wake lost its tail: ${prompt}`);
+const named = prompt.includes("This home enables config/away-standing-dispatch");
+if (process.env.EXPECT_FLAG === "present" && !named) throw new Error(`the flag is present but the tail does not name the standing dispatch: ${prompt}`);
+if (process.env.EXPECT_FLAG === "absent" && prompt.includes("away-standing-dispatch")) {
+  throw new Error(`the flag is absent but the tail names the standing dispatch: ${prompt}`);
+}
+const report = globalThis.__fmSessions[0].options.customTools.find((tool) => tool.name === "fm_branch_report");
+await report.execute("r1", { task: "branch-driver", verdict: "routine", summary: "worker healthy" }, undefined, undefined, {});
+finishPrompt();
+await offer.settlement;
+process.exit(0);
+EOF
+    status=$?
+    out=$(cat "$TMP_ROOT/node-output")
+    expect_code 0 "$status" "the away tail must match the opt-in flag ($flag): $out"
+  done
+  pass "Pi branch: the away tail names the standing-order dispatch only under config/away-standing-dispatch"
 }
 
 test_branch_predrain_recheck_keeps_a_heartbeat_a_co_present_check_arrives_under() {
@@ -3185,6 +3315,19 @@ if (mirrored[2].content !== `[captain] ${entries[6].message.content}`) {
 }
 if (mirrored.some((m) => m.content.includes("operational injection") || m.content.includes("tool output") || m.content.includes("merged note"))) {
   throw new Error("mirror leaked operational, tool, or merge-note traffic");
+}
+
+// A run that pi.sendCustomMessage starts carries a custom message and no
+// prompt, so reading the prompt here threw and every such run surfaced the
+// failure instead of starting. It is not captain input either, so nothing of
+// it reaches the mirror.
+const mirroredBeforeCustomRun = session.ops.filter((op) => op.kind === "custom").length;
+await fire("before_agent_start", {
+  messageType: "custom",
+  message: { role: "custom", customType: "fm-branch-merge", content: "merge note that starts its own run" },
+}, ctx);
+if (session.ops.filter((op) => op.kind === "custom").length !== mirroredBeforeCustomRun) {
+  throw new Error("a custom-message run was mirrored as captain dialog");
 }
 
 // The durable cursor advances: a second turn_end mirrors only NEW dialog.
@@ -4377,6 +4520,51 @@ EOF
   pass "branch activates on a cold start once the lock is acquired, never before"
 }
 
+# On Windows the session lock may hold a tagged win:<pid> (bin/fm-session-lock-lib.sh),
+# and native Node sees that Windows pid directly. The branch activates for its own
+# tagged lock and never for a malformed tag or for any tag off Windows. Each run
+# sets the platform for the whole process so every host exercises both sides.
+test_branch_activates_for_a_windows_tagged_session_lock() {
+  local repo home platform out status
+  for platform in win32 linux; do
+    repo="$TMP_ROOT/tagged-lock-$platform-root"
+    home="$TMP_ROOT/tagged-lock-$platform-home"
+    mkdir -p "$home/state" "$home/config"
+    install_pi_branch_extension_fixture "$repo"
+    PLUGIN="$repo/.pi/extensions/fm-branch-supervision.ts" FM_HOME="$home" FM_ROOT_OVERRIDE="$ROOT" \
+      FM_TEST_SKIP_LOCK=1 FM_TEST_PLATFORM="$platform" DRIVER_PRELUDE="$DRIVER_PRELUDE" \
+      node --input-type=module > "$TMP_ROOT/node-output" 2>&1 <<'EOF'
+import { existsSync, writeFileSync } from "node:fs";
+const platform = Object.getOwnPropertyDescriptor(process, "platform");
+Object.defineProperty(process, "platform", { ...platform, value: process.env.FM_TEST_PLATFORM });
+const prelude = process.env.DRIVER_PRELUDE;
+await eval(`(async () => { ${prelude}; globalThis.__t = { fire, dispatch, settle, home, defaultSessionCtx }; })()`);
+const { fire, dispatch, settle, home, defaultSessionCtx } = globalThis.__t;
+const marker = `${home}/state/.pi-branch-extension-loaded`;
+
+writeFileSync(`${home}/state/.lock`, `win:${process.pid}x\n`);
+await fire("session_start", {}, defaultSessionCtx);
+if (dispatch("signal: malformed tag").accepted) throw new Error("branch accepted a wake under a malformed tagged lock");
+writeFileSync(`${home}/state/.lock`, `win:${process.pid}\n`);
+await fire("turn_end", {}, defaultSessionCtx);
+const accepted = dispatch("signal: tagged lock").accepted;
+if (process.platform !== "win32") {
+  if (accepted) throw new Error("branch accepted a wake under a tagged lock off Windows");
+  if (existsSync(marker)) throw new Error("branch wrote its marker under a tagged lock off Windows");
+  process.exit(0);
+}
+if (!accepted) throw new Error("branch refused a wake under its own Windows-tagged lock");
+await settle(() => (globalThis.__fmPrompts ?? []).length === 1, "tagged-lock branch wake prompt");
+if (!existsSync(marker)) throw new Error("owned tagged activation did not write the diagnostic marker");
+process.exit(0);
+EOF
+    status=$?
+    out=$(cat "$TMP_ROOT/node-output")
+    expect_code 0 "$status" "branch must read a Windows-tagged session lock only on Windows ($platform): $out"
+  done
+  pass "branch activates for its own Windows-tagged session lock only on Windows, never for a malformed tag"
+}
+
 test_queued_actions_recheck_lock_ownership() {
   local repo home out status
   repo="$TMP_ROOT/queued-ownership-root"
@@ -4939,6 +5127,150 @@ EOF
   pass "scopeForUnreadWake excludes every main-only class without vetoing eligible task-local rows, and writes the eligible snapshot"
 }
 
+# An Orca task's stale rows are keyed by its terminal handle, not a window
+# (bin/fm-watch.sh keys Orca endpoints by terminal=). The dispatcher must
+# resolve that terminal key to its task, so a terminal-keyed stale row queued
+# alongside another eligible row stays branch-owned instead of sending the
+# whole wake to main.
+test_branch_dispatch_resolves_terminal_keyed_orca_stale_row() {
+  local repo home out status
+  repo="$TMP_ROOT/dispatch-terminal-root"
+  home="$TMP_ROOT/dispatch-terminal-home"
+  mkdir -p "$repo/.pi/extensions/lib" "$home/state" "$home/projects/approved"
+  cp "$ROOT/.pi/extensions/lib/fm-branch-dispatch.ts" "$repo/.pi/extensions/lib/fm-branch-dispatch.ts"
+  cp "$ROOT/.pi/extensions/lib/fm-native-contract.ts" "$repo/.pi/extensions/lib/fm-native-contract.ts"
+  cp "$ROOT/.pi/extensions/lib/fm-async-exec.ts" "$repo/.pi/extensions/lib/fm-async-exec.ts"
+  cp "$ROOT/.pi/extensions/lib/fm-branch-model-picker.ts" "$repo/.pi/extensions/lib/fm-branch-model-picker.ts"
+  printf 'project=%s/projects/approved\nterminal=orca-term-1\n' "$home" > "$home/state/orca-task.meta"
+  LIB="$repo/.pi/extensions/lib/fm-branch-dispatch.ts" FM_HOME="$home" \
+    node --input-type=module > "$TMP_ROOT/node-output" 2>&1 <<'EOF'
+import { pathToFileURL } from "node:url";
+import { writeFileSync } from "node:fs";
+
+const { scopeForUnreadWake } = await import(pathToFileURL(process.env.LIB).href);
+const state = `${process.env.FM_HOME}/state`;
+const project = `${process.env.FM_HOME}/projects/approved`;
+
+for (const heartbeat of [false, true]) {
+  const queue = heartbeat
+    ? ["1\t1\theartbeat\theartbeat\theartbeat", "1\t2\tstale\torca-term-1\tstale: orca-term-1"]
+    : ["1\t1\tsignal\torca-task.status\tsignal: orca-task.status", "1\t2\tstale\torca-term-1\tstale: orca-term-1"];
+  writeFileSync(`${state}/.wake-queue`, queue.join("\n"));
+  const scope = scopeForUnreadWake(state, heartbeat);
+  if (!scope.eligible || scope.corrupted || scope.eligibleSeqs.slice().sort().join(",") !== "1,2") {
+    throw new Error(`a terminal-keyed stale row was not branch-owned (heartbeat=${heartbeat}): ${JSON.stringify(scope)}`);
+  }
+  if (scope.taskByWakeKey["orca-term-1"] !== "orca-task") {
+    throw new Error(`the terminal key did not resolve to its task: ${JSON.stringify(scope)}`);
+  }
+  if (!scope.projects.includes(project)) {
+    throw new Error(`the terminal-keyed task lost its project context: ${JSON.stringify(scope.projects)}`);
+  }
+}
+// A terminal must never silently change owners, including collisions with
+// another task's window or canonical task key. Exercise both record orders.
+for (const owner of ["a-owner", "z-owner"]) {
+  for (const field of ["terminal", "window", "task"]) {
+    for (const ownerProject of [`project=${project}\n`, "", "project=\n"]) {
+      const terminal = field === "task" ? owner : "orca-term-1";
+      writeFileSync(`${state}/orca-task.meta`, `project=${project}\nterminal=${terminal}\n`);
+      writeFileSync(`${state}/${owner}.meta`, `${ownerProject}${field === "task" ? "" : `${field}=${terminal}\n`}`);
+      writeFileSync(`${state}/${owner}.status`, "needs-decision: choose owner\n");
+      writeFileSync(`${state}/.wake-queue`, `1\t1\tsignal\torca-task.status\tsignal: orca-task.status\n1\t2\tstale\t${terminal}\tstale: ${terminal}`);
+      const scope = scopeForUnreadWake(state, false);
+      if (scope.eligible || !scope.corrupted || scope.eligibleSeqs.length !== 0) {
+        throw new Error(`conflicting ${field} ownership must leave the whole wake to MAIN (${owner}, project=${JSON.stringify(ownerProject)}): ${JSON.stringify(scope)}`);
+      }
+      // The empty record retains its task key but no endpoint claim.
+      writeFileSync(`${state}/${owner}.meta`, "");
+    }
+  }
+}
+for (const projectField of ["", "project=\n"]) {
+  writeFileSync(`${state}/orca-task.meta`, `${projectField}terminal=orca-term-1\n`);
+  writeFileSync(`${state}/orca-task.status`, "needs-decision: choose owner\n");
+  writeFileSync(`${state}/.wake-queue`, "1\t1\tstale\torca-term-1\tstale: orca-term-1");
+  const scope = scopeForUnreadWake(state, false);
+  if (scope.eligible || !scope.corrupted) {
+    throw new Error(`a unique projectless owner must remain unmappable: ${JSON.stringify(scope)}`);
+  }
+}
+process.exit(0);
+EOF
+  status=$?
+  out=$(cat "$TMP_ROOT/node-output")
+  expect_code 0 "$status" "a terminal-keyed Orca stale row must resolve to its task: $out"
+  pass "scopeForUnreadWake resolves unique Orca terminal owners and refuses conflicting aliases alongside another eligible row"
+}
+
+
+test_branch_dispatch_keeps_project_with_canonical_owner() {
+  local out status
+  ROOT="$ROOT" CASE_ROOT="$TMP_ROOT/canonical-owner" node --input-type=module > "$TMP_ROOT/node-output" 2>&1 <<'EOF'
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { spawnSync } from "node:child_process";
+import { pathToFileURL } from "node:url";
+
+const { scopeForUnreadWake, branchOfferForWake } = await import(pathToFileURL(`${process.env.ROOT}/.pi/extensions/lib/fm-branch-dispatch.ts`).href);
+const originalReaddir = fs.readdirSync;
+let fixture = 0;
+for (const reverse of [false, true]) {
+  const preload = `import fs from "node:fs"; import { syncBuiltinESMExports } from "node:module";
+    const original = fs.readdirSync;
+    fs.readdirSync = (...args) => { const names = original(...args).sort(); return ${reverse} ? names.reverse() : names; };
+    syncBuiltinESMExports();`;
+  fs.readdirSync = (...args) => {
+    const names = originalReaddir(...args).sort();
+    return reverse ? names.reverse() : names;
+  };
+  syncBuiltinESMExports();
+  for (const field of ["window", "terminal"]) {
+    for (const project of ["", "project=\n", "project=/owner\n"]) {
+      for (const key of ["fm-window", "fm-fm-window"]) {
+        const state = `${process.env.CASE_ROOT}/${fixture++}`;
+        fs.mkdirSync(state, { recursive: true });
+        fs.writeFileSync(`${state}/a.meta`, `${project}${field}=fm-window\n`);
+        fs.writeFileSync(`${state}/window.meta`, "project=/approved\n");
+        fs.writeFileSync(`${state}/window.status`, "needs-decision: choose owner\n");
+        fs.writeFileSync(`${state}/.wake-queue`, `1\t1\tstale\t${key}\tstale: ${key}\n`);
+        const check = (eligible, corrupted) => {
+          for (const afk of [false, true]) {
+            const scope = scopeForUnreadWake(state, false, afk);
+            assert.equal(scope.eligible, eligible, JSON.stringify({ reverse, field, project, key, scope }));
+            assert.equal(scope.corrupted, corrupted);
+            if (eligible) {
+              assert.deepEqual(scope.eligibleTasks, ["a"]);
+              assert.deepEqual(scope.projects, ["/owner"]);
+            }
+            assert.equal(branchOfferForWake(state, `stale: ${key}`, afk).eligible, eligible);
+            const cli = spawnSync(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(preload)}`,
+              `${process.env.ROOT}/bin/fm-branch-dispatch.mjs`, "offer", ...(afk ? ["--afk"] : [])], {
+              env: { ...process.env, FM_STATE_OVERRIDE: state }, input: `stale: ${key}\n`, encoding: "utf8",
+            });
+            assert.equal(cli.status, 0, cli.stderr);
+            const result = Object.fromEntries(cli.stdout.trim().split("\n").map((line) => line.split("=")));
+            assert.equal(result.eligible, eligible ? "1" : "0", cli.stdout);
+            assert.equal(result.corrupted, corrupted ? "1" : "0", cli.stdout);
+          }
+        };
+        check(Boolean(project.includes("/owner")), !project.includes("/owner"));
+        fs.writeFileSync(`${state}/window.meta`, `project=/approved\n${field}=fm-window\n`);
+        check(false, true);
+      }
+    }
+  }
+}
+fs.readdirSync = originalReaddir;
+syncBuiltinESMExports();
+EOF
+  status=$?
+  out=$(cat "$TMP_ROOT/node-output")
+  expect_code 0 "$status" "canonical ownership must govern scope and CLI offers: $out"
+  pass "scope and CLI keep projects with canonical owners in both discovery orders"
+}
+
 # A second mate's status log is one shared channel for many independently keyed
 # decisions, so its signal rows are judged by the span presented since the last
 # drain (bounded by bin/fm-classify-lib.sh's own presentation-cursor writer),
@@ -5055,6 +5387,43 @@ EOF
   pass "second-mate signal rows route by their new span while crewmate and stale routing stay unchanged"
 }
 
+link_real_pi_dependency() {
+  local package_dir=$1 fixture=$2 dependency=$3 candidate
+  for candidate in "$package_dir/node_modules/$dependency" "$package_dir/../../$dependency"; do
+    if [ -f "$candidate/package.json" ]; then
+      ln -s "$candidate" "$fixture/node_modules/$dependency" || return 1
+      return 0
+    fi
+  done
+  echo "missing Pi dependency $dependency: checked $package_dir/node_modules and $package_dir/../.." >&2
+  return 1
+}
+
+test_real_pi_dependency_layouts() {
+  local install package_dir fixture dependency layout out
+  install="$TMP_ROOT/dependency-layouts"
+  package_dir="$install/node_modules/@earendil-works/pi-coding-agent"
+  fixture="$install/fixture"
+  mkdir -p "$fixture/node_modules/@earendil-works"
+  for dependency in @earendil-works/pi-tui @earendil-works/pi-ai typebox; do
+    for layout in "$package_dir/../.." "$package_dir/node_modules"; do
+      mkdir -p "$layout/$dependency"
+      printf '%s\n' "$layout" > "$layout/$dependency/package.json"
+      link_real_pi_dependency "$package_dir" "$fixture" "$dependency" \
+        || fail "could not link $dependency from $layout"
+      [ "$(cat "$fixture/node_modules/$dependency/package.json")" = "$layout" ] \
+        || fail "wrong dependency selected for $dependency from $layout"
+      rm "$fixture/node_modules/$dependency"
+    done
+  done
+  if out=$(link_real_pi_dependency "$package_dir" "$fixture" missing-package 2>&1); then
+    fail "missing Pi dependency unexpectedly linked"
+  fi
+  [[ "$out" == *"missing Pi dependency missing-package:"* ]] \
+    || fail "missing dependency diagnostic did not name the package: $out"
+  pass "real Pi dependencies resolve siblings and prefer nested packages, with a clear missing-package failure"
+}
+
 # The model picker's bounded scrolling and its search ranking are Pi's own
 # SelectList and fuzzyFilter, so the guarantee only holds while the installed
 # Pi still exports them and still bounds what it renders. Stubs cannot answer
@@ -5074,7 +5443,8 @@ test_real_pi_picker_primitives_stay_bounded_and_searchable() {
   mkdir -p "$fixture/lib" "$fixture/node_modules/@earendil-works"
   cp "$ROOT/.pi/extensions/lib/fm-branch-model-picker.ts" "$fixture/lib/fm-branch-model-picker.ts"
   ln -s "$package_dir" "$fixture/node_modules/@earendil-works/pi-coding-agent"
-  ln -s "$package_dir/node_modules/@earendil-works/pi-tui" "$fixture/node_modules/@earendil-works/pi-tui"
+  link_real_pi_dependency "$package_dir" "$fixture" @earendil-works/pi-tui \
+    || fail "could not link the installed Pi picker dependency"
   original_dir=$PWD
   cd "$fixture" || fail "could not enter the Pi picker primitives fixture"
   LIB="$fixture/lib/fm-branch-model-picker.ts" PI_VERSION_FILE="$package_dir/package.json" \
@@ -5241,9 +5611,11 @@ test_outcomes_tool_uses_stock_execution_and_export_consumers() {
   cp "$ROOT/.pi/extensions/lib/fm-calm-visibility.ts" "$fixture/.pi/extensions/lib/fm-calm-visibility.ts"
   cp "$ROOT/.pi/extensions/lib/fm-operational-input.ts" "$fixture/.pi/extensions/lib/fm-operational-input.ts"
   ln -s "$package_dir" "$fixture/node_modules/@earendil-works/pi-coding-agent"
-  ln -s "$package_dir/node_modules/@earendil-works/pi-tui" "$fixture/node_modules/@earendil-works/pi-tui"
-  ln -s "$package_dir/node_modules/@earendil-works/pi-ai" "$fixture/node_modules/@earendil-works/pi-ai"
-  ln -s "$package_dir/node_modules/typebox" "$fixture/node_modules/typebox"
+  local dependency
+  for dependency in @earendil-works/pi-tui @earendil-works/pi-ai typebox; do
+    link_real_pi_dependency "$package_dir" "$fixture" "$dependency" \
+      || fail "could not link the installed Pi rendering dependency $dependency"
+  done
 
   out=$(cd "$fixture" && EXT="$fixture/.pi/extensions/fm-branch-supervision.ts" PI_PACKAGE_DIR="$package_dir" node --input-type=module 2>&1 <<'JS'
 import { pathToFileURL } from "node:url";
@@ -5949,6 +6321,7 @@ EOF
   pass "an extension-registered provider resolves in the isolated branch runtime"
 }
 
+test_real_pi_dependency_layouts
 test_outcomes_tool_call_headers_follow_the_loaded_pi_version
 test_outcomes_tool_uses_stock_execution_and_export_consumers
 test_real_pi_picker_primitives_stay_bounded_and_searchable
@@ -5960,6 +6333,8 @@ test_abbreviated_processing_request_points_to_full_outcome
 test_large_unprocessed_backlog_replays_in_batches
 test_undated_unprocessed_outcome_surfaces_and_stays_unprocessed
 test_branch_dispatch_classifies_main_only_rows_and_writes_the_eligible_snapshot
+test_branch_dispatch_resolves_terminal_keyed_orca_stale_row
+test_branch_dispatch_keeps_project_with_canonical_owner
 test_branch_dispatch_routes_secondmate_signal_by_new_span
 test_branch_cache_key_is_per_home_stable
 test_branch_default_on_heartbeat_afk_and_fallback
@@ -5967,6 +6342,7 @@ test_away_record_parks_main_and_presents_after_archive
 test_away_unchanged_held_outcome_reaches_the_captain_once_until_a_new_event
 test_away_only_wake_rejects_when_record_is_archived_before_drain
 test_away_claimed_heartbeat_on_a_task_wake_lifts_task_scoping
+test_away_tail_names_the_standing_dispatch_only_under_the_opt_in_flag
 test_branch_predrain_recheck_keeps_a_heartbeat_a_co_present_check_arrives_under
 test_branch_report_refuses_a_task_the_wake_did_not_name
 test_branch_predrain_recheck_excludes_new_main_owned_row_without_deferring_eligible_work
@@ -5991,6 +6367,7 @@ test_supervision_model_command_picks_effort_after_the_model
 test_unusable_model_pin_falls_back_to_main
 test_replacement_activation_cleans_leases_and_retries_failure
 test_cold_start_activates_after_lock_acquisition
+test_branch_activates_for_a_windows_tagged_session_lock
 test_queued_actions_recheck_lock_ownership
 test_stale_generation_boundaries_are_side_effect_free
 test_secondary_session_stays_inert
