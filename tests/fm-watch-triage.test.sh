@@ -2690,7 +2690,7 @@ test_footer_tick_does_not_reset_wedge_timer() {
   printf 'window=%s\nkind=ship\n' "$window" > "$state/footer-wedge.meta"
   printf 'working: still monitoring ci\n' > "$state/footer-wedge.status"
   sig=$(seen_sig "$state/footer-wedge.status"); printf '%s' "$sig" > "$state/.seen-footer-wedge_status"
-  key=$(printf '%s' "$window" | tr ':/.' '___')
+  key=$(watch_window_key "$window")
   export FM_FAKE_CREW_STATE='state: working · source: run-step · validating (running)'
   ticker=$(start_footer_ticker "$capture_file" 'no-mistakes axi run: validating...')
   sleep 0.5
@@ -2727,7 +2727,7 @@ test_footer_tick_surfaces_idle_pane_only_once() {
   printf 'window=%s\nkind=ship\n' "$window" > "$state/footer-once.meta"
   printf 'working: implementing\n' > "$state/footer-once.status"
   sig=$(seen_sig "$state/footer-once.status"); printf '%s' "$sig" > "$state/.seen-footer-once_status"
-  key=$(printf '%s' "$window" | tr ':/.' '___')
+  key=$(watch_window_key "$window")
   export FM_FAKE_CREW_STATE='state: unknown · source: none · no current-state source available'
   ticker=$(start_footer_ticker "$capture_file" 'API Error: Connection closed mid-response')
   sleep 0.5
@@ -2813,7 +2813,7 @@ test_short_capture_changes_still_count_as_progress() {
   printf 'window=%s\nkind=ship\n' "$window" > "$state/short-pane.meta"
   printf 'working: implementing\n' > "$state/short-pane.status"
   sig=$(seen_sig "$state/short-pane.status"); printf '%s' "$sig" > "$state/.seen-short-pane_status"
-  key=$(printf '%s' "$window" | tr ':/.' '___')
+  key=$(watch_window_key "$window")
   export FM_FAKE_CREW_STATE='state: unknown · source: none · no current-state source available'
   printf 'line one\nline two\n' > "$capture_file"
   PATH="$fakebin:$PATH" FM_FAKE_TMUX_WINDOW="$window" FM_FAKE_TMUX_CAPTURE="$capture_file" \
@@ -2855,7 +2855,7 @@ test_short_capture_changes_still_count_as_progress() {
 # runs; that is not a verdict about this window, so the cycle is retried.
 awaiting_cycle() {  # <dir> <state> <fakebin> <window> <pane-text>
   local dir=$1 state=$2 fakebin=$3 window=$4 text=$5 key out h pid _attempt
-  key=$(printf '%s' "$window" | tr ':/.' '___')
+  key=$(watch_window_key "$window")
   out="$dir/watch.out"
   printf '%s' "$text" > "$dir/pane.txt"
   h=$(hash_text "$text")
@@ -2929,7 +2929,7 @@ test_awaiting_pr_landing_absorbed_across_pane_churn() {
   dir=$(make_case awaiting-review-churn); state="$dir/state"; fakebin="$dir/fakebin"
   drain_out="$dir/drain.out"
   window="test:fm-awaiting"
-  key=$(printf '%s' "$window" | tr ':/.' '___')
+  key=$(watch_window_key "$window")
   statusf="$state/awaiting.status"
   printf 'window=%s\nkind=ship\nmode=direct-PR\n' "$window" > "$state/awaiting.meta"
   printf 'working: implementing\ndone: PR https://github.com/o/r/pull/7 checks green\n' > "$statusf"
